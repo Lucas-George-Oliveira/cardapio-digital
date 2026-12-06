@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { io } from "socket.io-client";
 import {
   LayoutGrid,
@@ -13,12 +13,47 @@ import {
   WifiOff,
   Play,
   Check,
+  Receipt,
 } from "lucide-react";
 
-const socket = io(
-  "https://upgraded-funicular-v6r4vv57pvrq3pw4v-3000.app.github.dev/",
-  { transports: ["websocket"] },
-);
+const API_URL =
+  import.meta.env.VITE_API_URL || `http://${window.location.hostname}:3000`;
+
+const socket = io(API_URL, {
+  transports: ["websocket", "polling"],
+});
+
+// Agrupa os itens de todos os pedidos da comanda para exibição clara no caixa/garçom
+const extrairItensConsumo = (pedidos = []) => {
+  const mapa = new Map();
+
+  pedidos.forEach((pedido) => {
+    (pedido.itens || []).forEach((item) => {
+      const prodId = item.produto?.id || item.produto_id;
+      const precoUnit = Number(
+        item.preco_unitario ?? item.produto?.preco ?? 0,
+      );
+      const qtd = Number(item.quantidade || 1);
+      const chave = `${prodId}_${precoUnit}`;
+
+      if (mapa.has(chave)) {
+        const existente = mapa.get(chave);
+        existente.quantidade += qtd;
+        existente.subtotal += precoUnit * qtd;
+      } else {
+        mapa.set(chave, {
+          id: chave,
+          nome: item.produto?.nome || "Item",
+          quantidade: qtd,
+          precoUnitario: precoUnit,
+          subtotal: precoUnit * qtd,
+        });
+      }
+    });
+  });
+
+  return Array.from(mapa.values());
+};
 
 export default function Balcao() {
   const [abaAtiva, setAbaAtiva] = useState("SALAO"); // SALAO, KDS, ESTOQUE
@@ -26,18 +61,22 @@ export default function Balcao() {
   const [somAtivado, setSomAtivado] = useState(false);
   const [agora, setAgora] = useState(Date.now());
 
+  const somAtivadoRef = useRef(somAtivado);
+  useEffect(() => {
+    somAtivadoRef.current = somAtivado;
+  }, [somAtivado]);
+
   // Estados de Dados
   const [mesasOnline, setMesasOnline] = useState([]);
   const [chamados, setChamados] = useState([]);
   const [pedidosCozinha, setPedidosCozinha] = useState([]);
   const [menuEstoque, setMenuEstoque] = useState([]);
+  const [taxaGarcomPorMesa, setTaxaGarcomPorMesa] = useState({});
 
-  // Configuração das mesas físicas do restaurante (Exemplo de 8 mesas)
   const totalMesas = [1, 2, 3, 4, 5, 6, 7, 8];
 
-  // Dispara um bip suave e profissional
   const tocarBip = useCallback(() => {
-    if (!somAtivado) return;
+    if (!somAtivadoRef.current) return;
     try {
       const AudioContext = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioContext();
@@ -45,7 +84,7 @@ export default function Balcao() {
       const gainNode = ctx.createGain();
 
       osc.type = "sine";
-      osc.frequency.setValueAtTime(880, ctx.currentTime); // Nota lá (A5)
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
       gainNode.gain.setValueAtTime(0.1, ctx.currentTime);
       gainNode.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
 
@@ -56,85 +95,155 @@ export default function Balcao() {
     } catch (e) {
       console.error("Erro ao tocar som", e);
     }
-  }, [somAtivado]);
+  }, []);
 
   useEffect(() => {
-    // Relógio interno para atualizar os cronômetros do KDS a cada 30 segundos
     const timer = setInterval(() => setAgora(Date.now()), 30000);
 
     // Busca inicial do cardápio para aba de Estoque
-    fetch(
-      "https://upgraded-funicular-v6r4vv57pvrq3pw4v-3000.app.github.dev/api/menu/admin",
-    )
+    fetch(`${API_URL}/api/menu/admin`)
       .then((res) => res.json())
-      .then((data) => setMenuEstoque(data))
+      .then((data) => {
+        if (Array.isArray(data)) setMenuEstoque(data);
+      })
       .catch((err) => console.error("Erro cardápio:", err));
 
-    // Conexão Socket
-    if (socket.connected) setConectado(true);
-    socket.on("connect", () => setConectado(true));
-    socket.on("disconnect", () => setConectado(false));
+    // Busca inicial dos pedidos ativos para o KDS
+    fetch(`${API_URL}/api/pedidos/ativos`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data)) {
+          setPedidosCozinha(
+            data.map((p) => ({
+              ...p,
+              recebidoEm: new Date(p.criado_em).getTime() || Date.now(),
+            })),
+          );
+        }
+      })
+      .catch((err) => console.error("Erro pedidos ativos:", err));
 
-    socket.on("atualizacao_mesas_online", setMesasOnline);
+    if (socket.connected) {
+      setConectado(true);
+      socket.emit("solicitar_mesas_online");
+    }
 
-    socket.on("novo_pedido", (pedido) => {
+    const onConnect = () => {
+      setConectado(true);
+      socket.emit("solicitar_mesas_online");
+    };
+    const onDisconnect = () => setConectado(false);
+
+    const onNovoPedido = (pedido) => {
       tocarBip();
-      setPedidosCozinha((prev) => [
-        ...prev,
-        {
-          ...pedido,
-          id_local: Date.now(),
-          recebidoEm: Date.now(),
-          statusLocal: "PENDENTE",
-        },
-      ]);
-    });
+      setPedidosCozinha((prev) => {
+        if (prev.some((p) => p.id === pedido.id)) return prev;
+        return [
+          ...prev,
+          {
+            ...pedido,
+            recebidoEm: pedido.criado_em
+              ? new Date(pedido.criado_em).getTime()
+              : Date.now(),
+          },
+        ];
+      });
+    };
 
-    socket.on("novo_chamado", (dados) => {
+    const onPedidoAtualizado = ({ id, status }) => {
+      setPedidosCozinha((prev) =>
+        prev.map((p) => (p.id === id ? { ...p, status } : p)),
+      );
+      if (status === "Entregue") {
+        setTimeout(() => {
+          setPedidosCozinha((prev) => prev.filter((p) => p.id !== id));
+        }, 2000);
+      }
+    };
+
+    const onNovoChamado = (dados) => {
       tocarBip();
       setChamados((prev) => {
-        const filtrado = prev.filter((c) => c.mesa !== dados.mesa);
+        const filtrado = prev.filter(
+          (c) => Number(c.mesa) !== Number(dados.mesa),
+        );
         return [...filtrado, dados];
       });
-    });
+    };
 
-    socket.on("chamado_concluido", (dados) => {
-      setChamados((prev) => prev.filter((c) => c.mesa !== dados.mesa));
-    });
+    const onChamadoConcluido = (dados) => {
+      const numMesa = Number(dados.mesa);
+      setChamados((prev) => prev.filter((c) => Number(c.mesa) !== numMesa));
+      setTaxaGarcomPorMesa((prev) => {
+        const copia = { ...prev };
+        delete copia[numMesa];
+        return copia;
+      });
+    };
+
+    socket.on("connect", onConnect);
+    socket.on("disconnect", onDisconnect);
+    socket.on("atualizacao_mesas_online", setMesasOnline);
+    socket.on("chamados_ativos", setChamados);
+    socket.on("novo_pedido", onNovoPedido);
+    socket.on("pedido_atualizado", onPedidoAtualizado);
+    socket.on("novo_chamado", onNovoChamado);
+    socket.on("chamado_concluido", onChamadoConcluido);
 
     return () => {
       clearInterval(timer);
-      socket.off("connect");
-      socket.off("disconnect");
-      socket.off("atualizacao_mesas_online");
-      socket.off("novo_pedido");
-      socket.off("novo_chamado");
-      socket.off("chamado_concluido");
+      socket.off("connect", onConnect);
+      socket.off("disconnect", onDisconnect);
+      socket.off("atualizacao_mesas_online", setMesasOnline);
+      socket.off("chamados_ativos", setChamados);
+      socket.off("novo_pedido", onNovoPedido);
+      socket.off("pedido_atualizado", onPedidoAtualizado);
+      socket.off("novo_chamado", onNovoChamado);
+      socket.off("chamado_concluido", onChamadoConcluido);
     };
   }, [tocarBip]);
 
   // Ações do Salão
   const marcarAtendido = (mesaNumero) =>
     socket.emit("marcar_atendido", { mesa: mesaNumero });
-  const fecharConta = (mesaNumero) =>
-    socket.emit("fechar_conta", { mesa: mesaNumero });
+
+  const fecharConta = (
+    mesaNumero,
+    incluirTaxaGarcom = false,
+    totalFinal = 0,
+  ) => {
+    socket.emit("fechar_conta", {
+      mesa: mesaNumero,
+      incluirTaxaGarcom,
+      totalFinal,
+    });
+  };
+
+  const toggleTaxaGarcom = (mesaNumero) => {
+    setTaxaGarcomPorMesa((prev) => ({
+      ...prev,
+      [mesaNumero]: !prev[mesaNumero],
+    }));
+  };
 
   // Ações do KDS (Cozinha)
-  const alterarStatusPedido = (idLocal, novoStatus) => {
+  const alterarStatusPedido = (pedidoId, novoStatus) => {
     setPedidosCozinha((prev) =>
-      prev.map((p) =>
-        p.id_local === idLocal ? { ...p, statusLocal: novoStatus } : p,
-      ),
+      prev.map((p) => (p.id === pedidoId ? { ...p, status: novoStatus } : p)),
     );
-    // Se foi entregue, removemos da tela após 2 segundos
-    if (novoStatus === "ENTREGUE") {
+    socket.emit("atualizar_status_pedido", {
+      pedidoId,
+      status: novoStatus,
+    });
+
+    if (novoStatus === "Entregue") {
       setTimeout(() => {
-        setPedidosCozinha((prev) => prev.filter((p) => p.id_local !== idLocal));
+        setPedidosCozinha((prev) => prev.filter((p) => p.id !== pedidoId));
       }, 2000);
     }
   };
 
-  // Ações do Estoque (Visual por enquanto, emitiria socket ou fetch PUT na próxima sprint)
+  // Ações do Estoque
   const toggleProduto = (categoriaId, produtoId) => {
     setMenuEstoque((prev) =>
       prev.map((cat) => {
@@ -144,7 +253,6 @@ export default function Balcao() {
             produtos: cat.produtos.map((p) => {
               if (p.id === produtoId) {
                 const novoStatus = !p.disponivel;
-                // Dispara o evento pro backend salvar no banco
                 socket.emit("toggle_estoque", {
                   produtoId: p.id,
                   disponivel: novoStatus,
@@ -196,13 +304,10 @@ export default function Balcao() {
             className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl font-bold transition-all ${abaAtiva === "KDS" ? "bg-blue-600 text-white shadow-lg shadow-blue-600/20" : "hover:bg-slate-800 text-slate-400"}`}
           >
             <ChefHat size={20} /> Fila da Cozinha
-            {pedidosCozinha.filter((p) => p.statusLocal !== "ENTREGUE").length >
+            {pedidosCozinha.filter((p) => p.status !== "Entregue").length >
               0 && (
               <span className="ml-auto bg-blue-500 text-white text-xs px-2 py-0.5 rounded-full">
-                {
-                  pedidosCozinha.filter((p) => p.statusLocal !== "ENTREGUE")
-                    .length
-                }
+                {pedidosCozinha.filter((p) => p.status !== "Entregue").length}
               </span>
             )}
           </button>
@@ -235,10 +340,10 @@ export default function Balcao() {
               <LayoutGrid className="text-emerald-600" /> Gestão de Mesas
             </h2>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 items-start">
               {totalMesas.map((numero) => {
-                const isOnline = mesasOnline.includes(numero);
-                const chamado = chamados.find((c) => c.mesa === numero);
+                const isOnline = mesasOnline.map(Number).includes(numero);
+                const chamado = chamados.find((c) => Number(c.mesa) === numero);
 
                 let corBorda = "border-slate-200";
                 let corFundo = "bg-white";
@@ -248,7 +353,8 @@ export default function Balcao() {
                 if (isOnline) {
                   statusTexto = "ONLINE";
                   StatusIcon = Wifi;
-                  corBorda = "border-emerald-200";
+                  corBorda = "border-emerald-400";
+                  corFundo = "bg-emerald-50/30";
                 }
 
                 if (chamado?.tipo === "GARCOM") {
@@ -262,6 +368,19 @@ export default function Balcao() {
                   statusTexto = "PEDIU A CONTA";
                   StatusIcon = Clock;
                 }
+
+                // Dados detalhados da conta quando a mesa solicita fechamento
+                const itensConsumo =
+                  chamado?.tipo === "CONTA"
+                    ? extrairItensConsumo(chamado.pedidos)
+                    : [];
+                const subtotalConsumo =
+                  chamado?.tipo === "CONTA" ? Number(chamado.total || 0) : 0;
+                const comTaxaGarcom = Boolean(taxaGarcomPorMesa[numero]);
+                const valorTaxaGarcom = subtotalConsumo * 0.1;
+                const totalFinal = comTaxaGarcom
+                  ? subtotalConsumo + valorTaxaGarcom
+                  : subtotalConsumo;
 
                 return (
                   <div
@@ -285,7 +404,7 @@ export default function Balcao() {
                       </div>
                     </div>
 
-                    <div className="mt-auto pt-4 flex flex-col gap-2">
+                    <div className="mt-auto pt-2 flex flex-col gap-2">
                       {chamado?.tipo === "GARCOM" && (
                         <button
                           onClick={() => marcarAtendido(numero)}
@@ -297,19 +416,93 @@ export default function Balcao() {
 
                       {chamado?.tipo === "CONTA" && (
                         <div className="space-y-3">
-                          <div className="bg-white p-3 rounded-xl border border-rose-100 text-center">
-                            <span className="block text-xs font-bold text-slate-400 uppercase">
-                              Total a receber
-                            </span>
-                            <span className="text-xl font-black text-slate-900">
-                              R${" "}
-                              {chamado.total
-                                ? chamado.total.toFixed(2)
-                                : "0.00"}
-                            </span>
+                          {/* EXTRATO DETALHADO DOS ITENS */}
+                          <div className="bg-white p-3.5 rounded-xl border border-rose-100 space-y-3">
+                            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                              <span className="text-xs font-black text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                                <Receipt size={14} className="text-rose-500" />
+                                Consumo da Mesa
+                              </span>
+                              <span className="text-xs font-bold text-slate-400">
+                                {itensConsumo.reduce(
+                                  (acc, item) => acc + item.quantidade,
+                                  0,
+                                )}{" "}
+                                un.
+                              </span>
+                            </div>
+
+                            {itensConsumo.length === 0 ? (
+                              <p className="text-xs text-slate-400 text-center py-2">
+                                Nenhum item detalhado encontrado.
+                              </p>
+                            ) : (
+                              <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                                {itensConsumo.map((item) => (
+                                  <div
+                                    key={item.id}
+                                    className="flex items-start justify-between gap-2 text-xs border-b border-slate-50 pb-2 last:border-0 last:pb-0"
+                                  >
+                                    <div className="text-slate-700">
+                                      <span className="font-black text-slate-900 mr-1">
+                                        {item.quantidade}x
+                                      </span>
+                                      <span className="font-semibold">
+                                        {item.nome}
+                                      </span>
+                                      <span className="block text-[11px] text-slate-400">
+                                        R$ {item.precoUnitario.toFixed(2)} un.
+                                      </span>
+                                    </div>
+                                    <span className="font-bold text-slate-900 whitespace-nowrap">
+                                      R$ {item.subtotal.toFixed(2)}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* SUBTOTAL E OPÇÃO DOS 10% DO GARÇOM */}
+                            <div className="pt-2 border-t border-slate-100 space-y-2">
+                              <div className="flex justify-between text-xs font-bold text-slate-500">
+                                <span>Subtotal consumo</span>
+                                <span>R$ {subtotalConsumo.toFixed(2)}</span>
+                              </div>
+
+                              <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200/70 cursor-pointer transition-colors select-none">
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={comTaxaGarcom}
+                                    onChange={() => toggleTaxaGarcom(numero)}
+                                    className="w-4 h-4 accent-rose-600 rounded cursor-pointer"
+                                  />
+                                  <span className="text-xs font-bold text-slate-700">
+                                    Adicionar 10% garçom
+                                  </span>
+                                </div>
+                                <span
+                                  className={`text-xs font-black ${comTaxaGarcom ? "text-emerald-600" : "text-slate-400"}`}
+                                >
+                                  + R$ {valorTaxaGarcom.toFixed(2)}
+                                </span>
+                              </label>
+
+                              <div className="pt-2 border-t border-dashed border-slate-200 flex items-center justify-between">
+                                <span className="text-xs font-black text-slate-500 uppercase">
+                                  Total a receber
+                                </span>
+                                <span className="text-xl font-black text-slate-900">
+                                  R$ {totalFinal.toFixed(2)}
+                                </span>
+                              </div>
+                            </div>
                           </div>
+
                           <button
-                            onClick={() => fecharConta(numero)}
+                            onClick={() =>
+                              fecharConta(numero, comTaxaGarcom, totalFinal)
+                            }
                             className="w-full py-3 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl shadow-lg shadow-rose-600/30 flex items-center justify-center gap-2"
                           >
                             💲 Encerrar Mesa
@@ -350,17 +543,18 @@ export default function Balcao() {
             ) : (
               <div className="flex flex-nowrap gap-6 overflow-x-auto pb-8 no-scrollbar items-start">
                 {pedidosCozinha
-                  .filter((p) => p.statusLocal !== "ENTREGUE")
+                  .filter((p) => p.status !== "Entregue")
                   .map((pedido) => {
-                    const minutosAtras = Math.floor(
-                      (agora - pedido.recebidoEm) / 60000,
+                    const minutosAtras = Math.max(
+                      0,
+                      Math.floor((agora - pedido.recebidoEm) / 60000),
                     );
                     const isAtrasado = minutosAtras >= 15;
 
                     return (
                       <div
-                        key={pedido.id_local}
-                        className={`min-w-[320px] max-w-[320px] bg-white rounded-2xl flex flex-col overflow-hidden shadow-xl border-t-8 ${pedido.statusLocal === "PREPARANDO" ? "border-blue-500" : isAtrasado ? "border-rose-600 animate-pulse" : "border-amber-400"}`}
+                        key={pedido.id}
+                        className={`min-w-[320px] max-w-[320px] bg-white rounded-2xl flex flex-col overflow-hidden shadow-xl border-t-8 ${pedido.status === "Preparo" ? "border-blue-500" : isAtrasado ? "border-rose-600 animate-pulse" : "border-amber-400"}`}
                       >
                         <div className="p-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
                           <div>
@@ -381,7 +575,7 @@ export default function Balcao() {
                         <div className="p-5 flex-1 overflow-y-auto space-y-4 bg-white">
                           {pedido.itens.map((item, idx) => (
                             <div
-                              key={idx}
+                              key={item.id || idx}
                               className="border-b border-slate-50 pb-3 last:border-0 last:pb-0"
                             >
                               <div className="flex items-start gap-3">
@@ -405,13 +599,10 @@ export default function Balcao() {
                         </div>
 
                         <div className="p-4 bg-slate-50 border-t border-slate-100">
-                          {pedido.statusLocal === "PENDENTE" ? (
+                          {pedido.status === "Pendente" ? (
                             <button
                               onClick={() =>
-                                alterarStatusPedido(
-                                  pedido.id_local,
-                                  "PREPARANDO",
-                                )
+                                alterarStatusPedido(pedido.id, "Preparo")
                               }
                               className="w-full py-4 bg-blue-600 hover:bg-blue-700 text-white font-black text-lg rounded-xl shadow-lg flex items-center justify-center gap-2"
                             >
@@ -421,7 +612,7 @@ export default function Balcao() {
                           ) : (
                             <button
                               onClick={() =>
-                                alterarStatusPedido(pedido.id_local, "ENTREGUE")
+                                alterarStatusPedido(pedido.id, "Entregue")
                               }
                               className="w-full py-4 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-lg rounded-xl shadow-lg flex items-center justify-center gap-2"
                             >

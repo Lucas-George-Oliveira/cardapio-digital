@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { io } from "socket.io-client";
 import {
   Utensils,
@@ -14,10 +14,12 @@ import {
   AlertCircle,
 } from "lucide-react";
 
-const socket = io(
-  "https://upgraded-funicular-v6r4vv57pvrq3pw4v-3000.app.github.dev/",
-  { transports: ["websocket"] },
-);
+const API_URL =
+  import.meta.env.VITE_API_URL || `http://${window.location.hostname}:3000`;
+
+const socket = io(API_URL, {
+  transports: ["websocket", "polling"],
+});
 
 export default function Mesa() {
   const [numeroMesa, setNumeroMesa] = useState(
@@ -26,7 +28,7 @@ export default function Mesa() {
   const [inputMesa, setInputMesa] = useState("");
   const [inputPin, setInputPin] = useState("");
   const [mostrarConfigPin, setMostrarConfigPin] = useState(false);
-  const [cliquesLogo, setCliquesLogo] = useState(0);
+  const [, setCliquesLogo] = useState(0);
 
   const [categorias, setCategorias] = useState([]);
   const [carrinho, setCarrinho] = useState([]);
@@ -42,8 +44,39 @@ export default function Mesa() {
   const [categoriaAtiva, setCategoriaAtiva] = useState(null);
   const [modalExtratoAberto, setModalExtratoAberto] = useState(false);
 
-  // Ref para calcular o tempo offline (Sincronização Inteligente - Sprint 10)
   const tempoOfflineRef = useRef(null);
+
+  const carregarCardapio = useCallback(() => {
+    fetch(`${API_URL}/api/menu`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (!Array.isArray(data)) return;
+        setCategorias(data);
+        setCategoriaAtiva(
+          (prev) => prev || (data.length > 0 ? data[0].id : null),
+        );
+      })
+      .catch((err) => console.error("Erro ao buscar cardápio:", err));
+  }, []);
+
+  const carregarComanda = useCallback(() => {
+    if (!numeroMesa) return;
+    fetch(`${API_URL}/api/mesas/${numeroMesa}/comanda`)
+      .then((res) => {
+        if (!res.ok) throw new Error("Mesa não encontrada no servidor");
+        return res.json();
+      })
+      .then((data) => {
+        setComanda({
+          pedidos: data.pedidos || [],
+          total_acumulado: Number(data.total_acumulado) || 0,
+        });
+        if (data.status_mesa) {
+          setEstadoMesa(data.status_mesa.toUpperCase());
+        }
+      })
+      .catch((err) => console.error("Erro ao carregar comanda:", err));
+  }, [numeroMesa]);
 
   useEffect(() => {
     if (!numeroMesa) return;
@@ -51,45 +84,12 @@ export default function Mesa() {
     if (socket.connected) setConectado(true);
     socket.emit("registrar_mesa", Number(numeroMesa));
 
-    const carregarCardapio = () => {
-      fetch(
-        "https://upgraded-funicular-v6r4vv57pvrq3pw4v-3000.app.github.dev/api/menu",
-      )
-        .then((res) => res.json())
-        .then((data) => {
-          setCategorias(data);
-          setCategoriaAtiva(
-            (prev) => prev || (data.length > 0 ? data[0].id : null),
-          );
-        })
-        .catch((err) => console.error("Erro ao buscar cardápio:", err));
-    };
-
-    const carregarComanda = () => {
-      fetch(
-        `https://upgraded-funicular-v6r4vv57pvrq3pw4v-3000.app.github.dev/api/mesas/${numeroMesa}/comanda`,
-      )
-        .then((res) => res.json())
-        .then((data) => {
-          setComanda({
-            pedidos: data.pedidos || [],
-            total_acumulado: data.total_acumulado || 0,
-          });
-          if (data.status_mesa) setEstadoMesa(data.status_mesa);
-        })
-        .catch((err) => console.error("Erro ao carregar comanda:", err));
-    };
-
-    // Lógica de Sincronização ao Reconectar
     const onConnect = () => {
       setConectado(true);
+      socket.emit("registrar_mesa", Number(numeroMesa));
       if (tempoOfflineRef.current) {
         const tempoOffline = Date.now() - tempoOfflineRef.current;
-        // Se ficou mais de 10 segundos sem rede, sincroniza com o servidor
         if (tempoOffline >= 10000) {
-          console.log(
-            `[Sync] Reconectado após ${Math.round(tempoOffline / 1000)}s. Atualizando dados da mesa...`,
-          );
           carregarComanda();
           carregarCardapio();
         }
@@ -99,7 +99,7 @@ export default function Mesa() {
 
     const onDisconnect = () => {
       setConectado(false);
-      tempoOfflineRef.current = Date.now(); // Marca a exata hora que caiu a rede
+      tempoOfflineRef.current = Date.now();
     };
 
     const onLiberarBotoes = () => setEstadoMesa("LIVRE");
@@ -110,14 +110,14 @@ export default function Mesa() {
       alert("✅ Conta paga com sucesso! A mesa foi liberada.");
     };
 
-    // Escutando Eventos
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("liberar_botoes_atendimento", onLiberarBotoes);
     socket.on("conta_paga", onContaPaga);
-    socket.on("estoque_atualizado", carregarCardapio); // Atualiza se gerente mudar o estoque
+    socket.on("estoque_atualizado", carregarCardapio);
+    socket.on("pedido_confirmado", carregarComanda);
+    socket.on("comanda_atualizada", carregarComanda);
 
-    // Fetch inicial
     carregarCardapio();
     carregarComanda();
 
@@ -127,14 +127,18 @@ export default function Mesa() {
       socket.off("liberar_botoes_atendimento", onLiberarBotoes);
       socket.off("conta_paga", onContaPaga);
       socket.off("estoque_atualizado", carregarCardapio);
+      socket.off("pedido_confirmado", carregarComanda);
+      socket.off("comanda_atualizada", carregarComanda);
     };
-  }, [numeroMesa]);
+  }, [numeroMesa, carregarCardapio, carregarComanda]);
 
   const salvarConfiguracaoMesa = () => {
     if (inputPin !== "1234") return alert("PIN Administrativo incorreto.");
-    if (!inputMesa) return alert("Informe o número da mesa.");
-    localStorage.setItem("mesa_numero", inputMesa);
-    setNumeroMesa(inputMesa);
+    if (!inputMesa || Number(inputMesa) <= 0)
+      return alert("Informe um número de mesa válido.");
+    localStorage.setItem("mesa_numero", String(Number(inputMesa)));
+    setNumeroMesa(String(Number(inputMesa)));
+    setInputPin("");
     setMostrarConfigPin(false);
   };
 
@@ -155,7 +159,6 @@ export default function Mesa() {
     setObservacaoModal("");
   };
 
-  // Lógica Imutável Corrigida para evitar itens duplicados
   const confirmarAdicaoCarrinho = () => {
     if (!produtoSelecionado) return;
     setCarrinho((prev) => {
@@ -215,7 +218,7 @@ export default function Mesa() {
     };
     socket.emit("novo_pedido", pedido);
     setCarrinho([]);
-    setTimeout(carregarComanda, 500); // Atualiza o extrato após enviar o pedido
+    setTimeout(carregarComanda, 500);
   };
 
   const chamarGarcom = () => {
@@ -243,7 +246,6 @@ export default function Mesa() {
     });
   };
 
-  // TELA DE CONFIGURAÇÃO (INSTALADOR)
   if (!numeroMesa || mostrarConfigPin) {
     return (
       <div className="fixed inset-0 bg-slate-900 flex items-center justify-center p-4 z-50">
@@ -257,7 +259,7 @@ export default function Mesa() {
           <div className="space-y-4">
             <input
               type="number"
-              placeholder="Número da Mesa"
+              placeholder="Número da Mesa (1 a 8)"
               value={inputMesa}
               onChange={(e) => setInputMesa(e.target.value)}
               className="w-full px-4 py-3 rounded-xl border border-slate-200 text-lg font-bold"
@@ -404,7 +406,7 @@ export default function Mesa() {
             </span>
             <span className="text-3xl font-black text-slate-900 tracking-tight">
               <span className="text-lg font-bold text-slate-400 mr-1">R$</span>
-              {comanda.total_acumulado.toFixed(2)}
+              {(comanda.total_acumulado || 0).toFixed(2)}
             </span>
           </div>
         </div>
@@ -716,7 +718,7 @@ export default function Mesa() {
                 Total a Pagar
               </span>
               <span className="font-black text-4xl tracking-tight">
-                R$ {comanda.total_acumulado.toFixed(2)}
+                R$ {(comanda.total_acumulado || 0).toFixed(2)}
               </span>
             </div>
           </div>

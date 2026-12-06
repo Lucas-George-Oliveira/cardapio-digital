@@ -15,21 +15,21 @@ model Categoria {
 }
 
 model Produto {
-  id           Int           @id @default(autoincrement())
+  id           Int          @id @default(autoincrement())
   categoria_id Int
   nome         String
   descricao    String?
   preco        Float
-  disponivel   Boolean       @default(true)
+  disponivel   Boolean      @default(true)
   imagem_url   String?
-  categoria    Categoria     @relation(fields: [categoria_id], references: [id])
+  categoria    Categoria    @relation(fields: [categoria_id], references: [id])
   itensPedido  ItemPedido[]
 }
 
 model Mesa {
   id      Int      @id @default(autoincrement())
   numero  Int      @unique
-  status  String   @default("Livre") // Livre, Ocupada, Chamando, Conta
+  status  String   @default("LIVRE") // LIVRE, AGUARDANDO_GARCOM, AGUARDANDO_CONTA
   pedidos Pedido[]
 }
 
